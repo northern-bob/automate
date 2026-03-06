@@ -253,7 +253,49 @@ Instead of nodes pulling from a remote registry over NFS:
 
 ---
 
-## 6. Recommended Strategy (Prioritized)
+## 6. Image Size Optimization & Pull Tuning
+
+### Reducing ML image sizes
+
+A naive PyTorch + CUDA image can reach ~7.6 GB. Key optimizations:
+
+- **Multi-stage builds**: Separate build-time (`cuda-devel`, compilers) from runtime. Copy only needed artifacts → ~45% reduction (6.88 GB → 3.82 GB)
+- **PyTorch wheels bundle CUDA runtime**: You may not need `nvidia/cuda:runtime` at all. PyTorch pip wheels include CUDA, cuDNN, and NCCL. Start from plain Ubuntu/Debian base.
+- **Use `pip install --no-cache-dir`** with correct wheel index URL (e.g., `+cu121`) → ~62% reduction (down to ~2.9 GB)
+- **Don't bake model weights into images**: Mount via PV or download at runtime
+- **Standardize base images**: Use 2-3 common CUDA/PyTorch bases across teams so layer-level deduplication is maximized
+- **Clean aggressively**: Remove `.pyc`, test dirs from `site-packages`, apt lists, pip cache
+
+### Pull parallelism settings
+
+Default: `serializeImagePulls: true` — kubelet pulls images one at a time per node. One large ML image blocks all other pod starts.
+
+```yaml
+# kubelet config (k8s 1.27+)
+serializeImagePulls: false
+maxParallelImagePulls: 5    # Must set serializeImagePulls: false if >= 2
+```
+
+For GPU training clusters with 10-30GB images, `maxParallelImagePulls: 2-5` balances network saturation against startup speed. Note: this is per-node — 100 nodes still pull from the registry simultaneously (P2P solutions address that).
+
+### Ephemeral storage management
+
+- **Set ephemeral storage requests and limits** on training pods with 20-30% buffer above actual usage
+- **Separate imagefs onto its own disk/partition** — critical when ML images are 10-30GB and checkpoints can be hundreds of GB
+- **Set higher imagefs thresholds** (e.g., 15-20% available) since a single ML image GC might not free enough space
+- **Use ResourceQuotas** per namespace to prevent one team from filling imagefs
+- **Checkpoint to persistent storage** (PV) — ephemeral storage is lost on eviction, and GPU training jobs are expensive to restart
+- Note: QoS classification does NOT apply to ephemeral storage eviction
+
+### What big orgs do
+
+- **Meta** (600K+ GPUs): Layered stack — drivers/firmware baked into host (slow rolling upgrades), CUDA/frameworks in job containers (fluid restarts). Every component kept consistent across the cluster.
+- **NVIDIA NGC**: Monthly-optimized containers for PyTorch/TensorFlow/NeMo with CVE scanning. `runtime` vs `devel` variants — use `runtime` for production.
+- **Google**: Pioneered Stargz format, GKE Image Streaming, supports Slurm via Cluster Toolkit for HPC-style training.
+
+---
+
+## 7. Recommended Strategy (Prioritized)
 
 **Immediate wins (do now):**
 1. **Move `/var/lib/containerd` to local NVMe/SSD** — eliminates the root cause of NFS+containerd conflicts
@@ -296,3 +338,12 @@ Instead of nodes pulling from a remote registry over NFS:
 1. **Spegel** (embedded in K3s) for peer-to-peer within cluster
 2. **eStargz** with K3s snapshotter support for lazy pulling
 3. **Harbor** or **Zot** as local registry cache
+
+### By cluster size
+
+| Cluster Size | Recommended Approach |
+|---|---|
+| **<50 nodes** | Golden AMI with pre-pulled images + local registry mirror + `serializeImagePulls: false` |
+| **50-500 nodes** | Above + Spegel for P2P sharing + kube-fledged for image cache management |
+| **500-5000 nodes** | Harbor + Dragonfly P2P per zone + eStargz/SOCI lazy pulling + separate imagefs |
+| **5000+ nodes** | Dragonfly at scale + golden AMIs + layered stack (Meta-style) + custom pipeline with NGC bases |

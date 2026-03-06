@@ -13,22 +13,40 @@ On large GPU training clusters using NFS-backed storage, container images (often
 
 ## 1. The NFS + Container Runtime Mismatch
 
-### Why containerd/CRI-O struggle on NFS
+### How containerd stores images
 
-- **containerd stores images at `/var/lib/containerd`** using an overlay snapshotter with content-addressed blob storage. This relies on filesystem operations (hardlinks, `mknod`, extended attributes) that NFS either doesn't support or supports poorly.
-- **Known containerd issue [#6273](https://github.com/containerd/containerd/issues/6273)**: Pulling images on fully NFS-backed nodes fails with `operation not supported` errors.
-- **Lock contention**: Multiple nodes writing to the same NFS mount during concurrent pulls creates heavy metadata contention.
-- **Stale file handles**: NFS clients that lose their mount or experience timeouts leave containerd in a broken state.
-- **imagefs miscalculation ([kubernetes#98935](https://github.com/kubernetes/kubernetes/issues/98935))**: When containerd spans two filesystems, kubelet miscalculates disk usage, breaking eviction logic.
+Containerd uses two main storage areas under `/var/lib/containerd/`:
+
+- **Content store** (`io.containerd.content.v1.content`): Raw compressed blobs (tar+gzip layers, manifests, configs), content-addressable by digest
+- **Snapshotter** (`io.containerd.snapshotter.v1.overlayfs`): Unpacked layer filesystems in parent-child chains. Each layer becomes a committed snapshot directory
+- **Metadata** (`io.containerd.metadata.v1.bolt/meta.db`): BoltDB database with image metadata, content refs, snapshot metadata. Uses **exclusive file locks** for writes
+
+Key detail: containerd keeps **dual copies** of each layer — compressed blob in content store + extracted filesystem in snapshotter — roughly doubling per-image disk usage. A 50GB image can consume 70-100GB+.
+
+### Why containerd/CRI-O fail on NFS
+
+- **OverlayFS is incompatible with NFS** ([containerd#6273](https://github.com/containerd/containerd/issues/6273)): OverlayFS requires `xattr`, `d_type`, and hardlink/symlink semantics that NFS doesn't support. Pulls fail with `"failed to convert; operation not supported"` and `"lsetxattr /: operation not supported"`. This is a **hard incompatibility** — not a performance issue, a total failure.
+- **BoltDB metadata + NFS = corruption risk** ([containerd#8790](https://github.com/containerd/containerd/issues/8790)): BoltDB relies on POSIX advisory file locks (`flock`/`fcntl`) which are notoriously unreliable on NFS. Running BoltDB on NFS risks database corruption, hangs (`"waiting for response from boltdb open"`), and deadlocks. Even on local filesystems there are known deadlock issues during concurrent pulls — NFS makes this dramatically worse.
+- **The `native` snapshotter is the only NFS-viable option, but prohibitively slow**: Uses plain file copies instead of overlay mounts. For 10-50GB ML images, the copy overhead is impractical.
+- **Stale file handles** ([kubernetes#75918](https://github.com/kubernetes/kubernetes/issues/75918)): When NFS server restarts or files are removed server-side, clients get `ESTALE` errors. OverlayFS mount points referencing stale NFS handles produce cascading failures.
+- **Thundering herd on pull storms**: Hundreds of GPU nodes pulling the same image simultaneously serializes all metadata operations through a single NFS-backed BoltDB file, creating cluster-wide lock contention.
+- **imagefs miscalculation** ([kubernetes#98935](https://github.com/kubernetes/kubernetes/issues/98935)): When containerd spans two filesystems, kubelet miscalculates disk usage, breaking eviction logic.
 
 ### What happens during a failed pull
 
-When a container image pull is interrupted:
-- **Content blobs** (compressed layer tarballs) may remain in containerd's content store
-- **Snapshots** (unpacked layers) may be partially written
-- These orphaned artifacts are **invisible to standard `crictl rmi --prune`** because they aren't associated with a complete image record
-- They can only be found via `ctr content ls` and `ctr snapshots ls`
-- On NFS, these partial writes are especially problematic because NFS doesn't support atomic operations the same way local filesystems do
+The pull process: resolve manifest → fetch layers in parallel → unpack layers **sequentially** → register image in metadata DB. Failure at any stage leaves debris:
+
+- **Download resumption is broken in practice** ([containerd#1526](https://github.com/containerd/containerd/issues/1526)): Content store was designed to support resuming partial downloads, but after cancellation, downloads restart from near-zero rather than resuming.
+- **Cancelled pulls discard ALL progress** ([moby#26146](https://github.com/moby/moby/issues/26146)): All layers from the cancelled attempt are discarded and must be re-pulled from scratch. If you never have a stable connection long enough for the full image, you cannot pull it at all.
+- **Power interruption corrupts snapshot state** ([moby#42964](https://github.com/moby/moby/issues/42964)): If interrupted during layer 4+ extraction, subsequent pulls fail with `"error creating overlay mount"` due to inconsistent snapshot/content store state.
+- **Snapshot-without-content bug** ([moby#49784](https://github.com/moby/moby/issues/49784)): If a snapshot exists but the corresponding content blob is missing (e.g., after partial cleanup), containerd skips re-pulling the content, leaving the image permanently broken.
+- **Pull hangs under network issues** ([containerd#11650](https://github.com/containerd/containerd/issues/11650)): Pulls can hang for an hour+ because timeout logic only triggers on zero progress, not slow progress.
+- Orphaned artifacts are **invisible to `crictl rmi --prune`** and can only be found via `ctr content ls` / `ctr snapshots ls`
+- **On NFS**, all failure modes are amplified: unreliable locking makes BoltDB metadata inconsistent, stale handles make partially-extracted snapshots inaccessible, and lack of atomic rename guarantees breaks content store integrity assumptions
+
+### Sequential unpacking bottleneck
+
+Containerd fetches layers in parallel but unpacks them **sequentially** (each layer must be applied on top of the previous). A [parallel unpacking proposal](https://github.com/containerd/containerd/issues/8881) showed **3x improvement** (120s → 40s) for a 5.4GB DL image. For 50GB images, this bottleneck is severe. Microsoft built [`mpi-stage`](https://techcommunity.microsoft.com/blog/azurehighperformancecomputingblog/mpi-stage-high-performance-file-distribution-for-hpc-clusters/4484366) specifically to address pull storms using MPI broadcast for efficient file distribution.
 
 ---
 

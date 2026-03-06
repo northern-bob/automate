@@ -45,17 +45,51 @@ When a container image pull is interrupted:
 
 ### Key limitations for large images on NFS
 
-- **Reactive, not proactive**: GC only fires when disk hits 85%. With 50GB images, you can blow past thresholds before GC runs (it checks every 5 minutes).
+- **Reactive, not proactive**: GC only fires when disk hits 85%. With 50GB images, you can blow past thresholds before GC runs (it checks every 5 minutes). The default `evictionHard` for `imagefs.available` is also 15% (85% usage), so GC and hard eviction trigger at the same point — zero headroom.
 - **Can't free enough space** ([kubernetes#71869](https://github.com/kubernetes/kubernetes/issues/71869)): Common error `failed to garbage collect required amount of images. Wanted to free X bytes, but freed 0 bytes` — happens when all images are in use or when the runtime can't identify orphaned layers.
 - **Doesn't track across kubelet restarts**: If kubelet restarts, `imageMaximumGCAge` timer resets, so images wait the full duration again.
 - **Doesn't clean partial pulls**: Kubelet GC only knows about complete images registered with CRI. Partial layers from failed pulls are invisible to it.
+- **DiskPressure stuck state** ([kubernetes#99094](https://github.com/kubernetes/kubernetes/issues/99094)): When `imagefs.minReclaim` is set, kubelet compares available space against the wrong threshold, gets stuck in DiskPressure, fixable only by restarting kubelet.
+- **Pause image gets GC'd** ([kubernetes#81756](https://github.com/kubernetes/kubernetes/issues/81756)): Under disk pressure, kubelet can delete the sandbox/pause image, which may be unpullable from private registries.
+- **Multi-repo tag bug** ([kubernetes#70238](https://github.com/kubernetes/kubernetes/issues/70238)): When an image is tagged in multiple repos on the same node, GC fails to remove orphaned layers due to multi-repo reference handling.
+- **Stopped container references** ([kubernetes#54440](https://github.com/kubernetes/kubernetes/issues/54440)): Image GC tries to remove images still referenced by stopped containers, producing errors — images are orphaned from a running-workload perspective but the runtime won't release them.
+
+### Containerd-specific partial pull issues
+
+- **Orphaned layers from failed pulls** ([containerd#10548](https://github.com/containerd/containerd/issues/10548)): Partial layers persist under `/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs` and `/var/lib/containerd/io.containerd.content.v1.content`. They don't appear in `ctr images ls`, `ctr leases ls`, or `ctr snapshots ls`. Standard cleanup tools can't find them.
+- **Dual storage during unpack** ([containerd#4249](https://github.com/containerd/containerd/issues/4249)): Unlike Docker (layer-by-layer), containerd unpacks ALL layers before cleanup. A 12GB compressed image needs ~24GB during pull (compressed + uncompressed), often causing `no space left on device` on constrained nodes.
+- **Silent removal failure** ([containerd#7698](https://github.com/containerd/containerd/issues/7698)): Containerd reports image removal as successful but only removes repoTags — image persists in the store. Requires containerd restart to actually remove.
+- **cadvisor metrics disappear**: cadvisor occasionally stops reporting disk metrics, so kubelet never triggers GC. Only a kubelet restart fixes this.
+
+### Containerd vs CRI-O GC comparison
+
+| Aspect | containerd | CRI-O |
+|--------|-----------|-------|
+| GC mechanism | Content-store mark-and-sweep with labels/leases | Relies entirely on kubelet GC decisions |
+| Partial pull cleanup | Known issue — orphaned layers persist ([#10548](https://github.com/containerd/containerd/issues/10548)) | Less documented; overlay accumulation possible |
+| Layer storage | Stores both compressed blobs and unpacked snapshots | Uses containers/storage with overlay driver |
+| Image pinning | Supported since v1.7 via `io.cri-containerd.pinned=pinned` label | Not natively supported |
+| GC scheduling | Built-in daily GC scheduler (configurable in `config.toml`) | No independent GC; depends on kubelet 5-min cycle |
+| Dedup option | `discard_unpacked_layers=true` to drop compressed blobs after unpack | Overlay driver handles natively |
+| Manual cleanup | `ctr -n k8s.io images rm` / `ctr -n k8s.io snapshot rm` | `crictl rmi --prune` or `podman system reset` |
+
+### `imageMaximumGCAge` (KEP-4210)
+
+- Available since k8s 1.30, graduating to **Stable in k8s 1.35**
+- Set via kubelet config: `imageMaximumGCAge: 24h` (or `72h`, etc.)
+- Deletes unused images after the specified duration **regardless of disk usage**
+- Default is `0` (disabled) — must be explicitly configured
+- **Caveat**: Age tracking resets on kubelet restart
+- **Risk**: Setting too low can cause frequently-used images (e.g., weekly cronjobs) to be deleted and re-pulled
 
 ### Recommendations for GC tuning
 
-- Enable `imageMaximumGCAge` (k8s 1.30+) — set to something like `24h` or `72h` to proactively clean unused images
+- Enable `imageMaximumGCAge: 24h` (k8s 1.30+) — proactively clean unused images
 - Lower `imageGCHighThresholdPercent` to 70-75% for large-image workloads
+- Enable containerd's `discard_unpacked_layers = true` to halve storage during pulls
 - Run periodic `crictl rmi --prune` via a DaemonSet or CronJob as a safety net
 - For orphaned content/snapshots from partial pulls, consider periodic `ctr -n k8s.io content ls` audits
+- Monitor for cadvisor metric gaps that can silently disable GC
 
 ---
 

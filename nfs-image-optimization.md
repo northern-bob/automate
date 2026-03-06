@@ -101,30 +101,40 @@ These technologies let containers **start before the full image is downloaded**,
 
 | Technology | Conversion Required? | P2P Support | Runtime Backend | Notes |
 |-----------|---------------------|-------------|-----------------|-------|
-| **[eStargz](https://github.com/containerd/stargz-snapshotter)** | Yes (but OCI-compatible) | No | FUSE | Mature, part of containerd project |
-| **[Nydus](https://github.com/containerd/nydus-snapshotter)** | Yes (or use zran for OCI) | Yes (Dragonfly) | FUSE, virtiofs, EROFS | CNCF project, best P2P story |
-| **[SOCI](https://www.buildbuddy.io/blog/image-streaming/)** | No (indexing only) | No | FUSE | AWS-backed, no image conversion needed |
-| **[OverlayBD](https://github.com/containerd/overlaybd)** | Yes | No | Block device | Block-level, good for very large images |
+| **[eStargz](https://github.com/containerd/stargz-snapshotter)** | Yes (but OCI-compatible) | No | FUSE | Mature, part of containerd project. K3s supports via `--snapshotter=estargz` |
+| **[Nydus](https://github.com/containerd/nydus-snapshotter)** | Yes (or use zran for OCI) | Yes (Dragonfly) | FUSE, virtiofs, EROFS | CNCF project, used at Ant Group across 10K+ nodes |
+| **[SOCI](https://www.buildbuddy.io/blog/image-streaming/)** | No (indexing only) | No | FUSE | AWS-backed, native on Bottlerocket/EKS. No image conversion needed |
+| **[OverlayBD](https://github.com/containerd/overlaybd)** | Yes | No | Block device | Block-level, niche adoption |
+| **[zstd:chunked](https://www.redhat.com/en/blog/faster-container-image-pulls)** | Build-time flag | No | Native (CRI-O/Podman) | Partial pull (not lazy). Up to 90% faster pulls. Fedora default. Not supported natively in containerd |
 
 **Impact**: HelloBench studies show image pulling = 76% of container startup time. Lazy pulling reduces this to near-zero — BuildBuddy reported **pull latency dropping from ~30s to ~4s** with SOCI.
 
-**Best fit for your case**: **SOCI** if you can't change your image build pipeline (no conversion needed, just indexing). **Nydus** if you want P2P distribution + lazy pulling combined.
+**SOCI parallel pull mode** (August 2025): Adds parallelization across download and unpacking phases, specifically targeting AI/ML images. At re:Invent 2025, AWS reported SOCI parallel pull + multi-NIC networking **reduced pod scheduling-to-running time by 3x** for 35GB+ training images (Anthropic), saving ~5 min P50 across thousands of servers. Grab's production tuning: increasing `concurrent_download_chunk_size` from 8MB to 16MB cut fresh-node pull from 60s to 24s (60% improvement).
+
+**GKE Image Streaming**: Google's proprietary equivalent — mounts image data via a remote filesystem with multi-tier caching. Containers go to Running in seconds regardless of image size. Free on GKE Standard. **Not available outside GKE** (tightly coupled to Artifact Registry infrastructure).
+
+**Key tradeoff**: Lazy pulling redistributes download time from startup to runtime. For ML workloads that access most image content immediately at startup, SOCI's parallel pull or pre-pulling may be more effective than pure lazy loading.
+
+**Best fit for your case**: **SOCI** if on AWS/EKS (no conversion, native support, parallel pull for large images). **Nydus** if self-managed and you want P2P + lazy pulling. **zstd:chunked** if using CRI-O/Podman (build-time only change, 90% faster pulls).
 
 ### 3b. P2P Image Distribution
 
 Instead of every node pulling from a central registry over NFS, distribute images peer-to-peer within the cluster:
 
-- **[Spegel](https://spegel.dev/)** — Stateless cluster-local OCI registry mirror. Deployed as a DaemonSet, every node acts as a registry mirror. Once one node has an image, all other nodes can pull from it locally. **Embedded in K3s and RKE2** natively. Low operational overhead, works with existing images.
+- **[Spegel](https://spegel.dev/)** — Stateless cluster-local OCI registry mirror. Deployed as a DaemonSet, every node acts as a pull-only OCI registry. Peers discover each other and advertise available images. Image pulls that took 21s dropped to <1ms when served from a peer. **Embedded in K3s and RKE2** natively. 3,300+ GitHub stars. **Limitation**: Only helps when at least one node already has the image — doesn't help with first pull of a new image.
 
-- **[Dragonfly](https://github.com/dragonflyoss/Dragonfly2)** — CNCF project providing P2P-based image and file distribution. More full-featured than Spegel (supports Nydus integration, scheduling, CDN-like caching), but more complex to operate.
+- **[Dragonfly](https://d7y.io/)** — CNCF **Graduated** project. Supernode-coordinated P2P distribution for images and files. Integrates with Nydus for lazy pulling + P2P delivery. Production scale: Alibaba (Singles' Day), Ant Group (10K+ nodes), Datadog (daemonset startup from 5 min to seconds). Now also used for **LLM model distribution**. More complex than Spegel but actively maintained with growing ecosystem.
 
-- **[Kraken](https://github.com/uber/kraken)** — Uber's P2P Docker registry. Designed for massive scale (reported to distribute 1M+ blobs per day at Uber). Heavier infrastructure but proven at extreme scale.
+- **[Kraken](https://github.com/uber/kraken)** — Uber's P2P Docker registry. 1M+ blobs/day, 20K blobs of 100MB-1GB distributed in <30s, 15K+ hosts per cluster. **Largely unmaintained** — last release May 2020. Not recommended for new deployments.
 
 ### 3c. Pre-pulling and Caching
 
-- **[kube-fledged](https://github.com/senthilrch/kube-fledged)** — Kubernetes operator that manages an image cache on worker nodes. Define which images should be cached where, and it handles pre-pulling.
+- **[kube-fledged](https://github.com/senthilrch/kube-fledged)** — Kubernetes operator with CRUD APIs for managing image cache lifecycle across specific nodes. Define which images should be cached where.
 - **[kube-image-keeper (kuik)](https://enix.io/en/blog/cache-image-docker-kubernetes/)** — Caches any image pulled at least once, ensuring it stays available even if the upstream registry goes down.
-- **DaemonSet pre-pull pattern** — Simple DaemonSet with `sleep infinity` containers using your training images. Ensures images are on every node before jobs start. Crude but effective.
+- **[k8s-image-pre-puller](https://github.com/Cdayz/k8s-image-pre-puller)** — Operator with `PrePullImage` CRD; supports `nodeSelector` (e.g., GPU nodes only) to avoid pulling 30GB ML images to non-GPU nodes.
+- **DaemonSet pre-pull pattern** — Simple DaemonSet with init containers that pull target images, then a `pause` container keeps the pod alive. Resource cost: `(memory limit) x (number of images) x (number of nodes)`. Crude but effective.
+
+**Note for ML training**: Pre-pulling is especially relevant because large ML images are accessed almost entirely at startup (Python imports, CUDA libs, model weights), which limits the benefit of lazy pulling. A `nodeSelector`-based pre-puller targeting GPU nodes is often the most practical first step.
 
 ---
 
@@ -200,9 +210,11 @@ Purpose-built for GPU training workloads on shared filesystems:
 
 Instead of nodes pulling from a remote registry over NFS:
 
-- **In-cluster registry mirror** (Harbor, Zot, or distribution/distribution as pull-through cache)
+- **[Harbor](https://goharbor.io/)** (CNCF Graduated) — Full-featured registry with **proxy cache** mode: first request pulls from upstream, stores locally, subsequent pulls served from cache. Supports Docker Hub, Quay, GCR, ECR as upstream. Kubernetes integration via containerd mirror config or mutating webhooks for automatic image URL rewriting. Key for Docker Hub rate limit mitigation.
+- **[Zot](https://zotregistry.dev/)** — Lightweight, OCI-native registry with pull-through cache. Simpler than Harbor; good for minimal infrastructure.
 - **Per-rack/zone mirrors** to reduce network hops
 - **Pre-baked node images / golden AMIs** — bake common base images (CUDA, PyTorch base) into the node OS image so they never need to be pulled
+- **Note**: CRI-O/Podman's `additionalimagestore` feature can mount a shared read-only image store, but containerd does not support this. No production-ready NFS-backed snapshotter exists for containerd.
 
 ---
 
@@ -238,3 +250,31 @@ Instead of nodes pulling from a remote registry over NFS:
 6. **Dragonfly P2P distribution** — if cluster is 100+ nodes and image churn is high
 7. **Pre-baked node images** — bake CUDA/PyTorch base layers into node OS images
 8. **Evaluate CVMFS or SquashFS** — if you're in an HPC-adjacent environment
+
+---
+
+## 7. Platform-Specific Recommendations
+
+### AWS / EKS
+1. **SOCI with parallel pull mode** — no image conversion, native Bottlerocket/EKS support, purpose-built for 35GB+ AI/ML images
+2. **Pre-pulling via DaemonSet** with GPU `nodeSelector` for repeatedly-used images
+3. **Spegel** to avoid redundant pulls across nodes after first pull
+
+### Self-managed / Multi-cloud Kubernetes
+1. **Nydus + Dragonfly** — P2P distribution with lazy pulling (strongest combined solution)
+2. **Harbor** as pull-through cache to reduce external registry load and rate limits
+3. **Spegel** for intra-cluster sharing
+
+### GKE
+1. **GKE Image Streaming** (zero-config, automatic, free)
+2. **Spegel** for cross-node sharing, **Harbor** for rate limit protection
+
+### Slurm / HPC
+1. **NVIDIA Enroot + Pyxis** — purpose-built for GPU training on shared filesystems
+2. **Apptainer/Singularity** with SIF on NFS — proven at 50-300GB scale
+3. **CVMFS** for multi-site software distribution
+
+### Edge / Air-gapped
+1. **Spegel** (embedded in K3s) for peer-to-peer within cluster
+2. **eStargz** with K3s snapshotter support for lazy pulling
+3. **Harbor** or **Zot** as local registry cache

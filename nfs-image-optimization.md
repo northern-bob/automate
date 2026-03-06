@@ -134,6 +134,15 @@ Instead of every node pulling from a central registry over NFS, distribute image
 
 The single most impactful change: **mount a local SSD/NVMe at `/var/lib/containerd`** and keep NFS only for training data PVCs.
 
+Containerd's `config.toml` supports this directly:
+
+```toml
+# /etc/containerd/config.toml
+[plugins."io.containerd.grpc.v1.cri"]
+  root = "/local-ssd/containerd"    # images on local NVMe
+  state = "/run/containerd"          # runtime state in tmpfs
+```
+
 ```
 Node architecture:
   /var/lib/containerd  →  local NVMe (imagefs)
@@ -147,15 +156,22 @@ This gives you:
 - Proper kubelet eviction behavior (imagefs and nodefs on real local filesystems)
 - NFS only used for what it's good at: shared read-heavy data access
 
+**Critical**: OverlayFS does not work on NFS. Placing containerd's root on NFS causes overlay mount failures. The `upperdir` and `workdir` require a local POSIX filesystem (ext4/XFS). Even `lowerdir` (read-only layers) on NFS is unsupported by containerd/CRI-O — use lazy-pull snapshotters or CVMFS instead.
+
+**Kubelet filesystem caveat**: Kubelet only supports two filesystems (`imagefs` and `nodefs`). Pod logs and emptyDir must share one of them. Placing pod logs on a separate filesystem from emptyDir breaks eviction logic — the node enters a limbo state instead of evicting faulty pods.
+
 ### 4b. CVMFS (CernVM File System)
 
-Used extensively in HPC (CERN, ATLAS experiment) for distributing container images efficiently:
+Used extensively in HPC (CERN, ATLAS experiment, ~100K worldwide clients, 1B+ files) for distributing container images efficiently:
 
 - Content-addressed, deduplicating, HTTP-based distribution
 - Images stored unpacked on CVMFS and mounted read-only into containers
+- **Containerd snapshotter plugin** (`cvmfs-snapshotter`): Assembles image layers from CVMFS, enables lazy pulling — containers start before entire image is locally available
 - Kubernetes integration via CSI plugin or DaemonSet
+- **Hierarchical caching**: Proxy servers at site level, "alien cache" mode for HPC cluster filesystems, offline preload mode
+- **`unpacked.cern.ch`**: Public repository hosting pre-unpacked container images
 - **Caveat**: [Running CVMFS client on one server and exporting via NFS is explicitly not recommended](https://cvmfs.readthedocs.io/en/latest/cpt-containers.html) — each node should run its own CVMFS client
-- Best for environments already using CVMFS for scientific software distribution
+- **vs stargz-snapshotter**: CVMFS scales better for large distributed clusters with third-party caches; stargz requires all clients to fetch from central registry
 
 ### 4c. Singularity/Apptainer with SquashFS
 
@@ -165,9 +181,22 @@ Common in HPC, less so in Kubernetes-native environments:
 - Can be stored on NFS and mounted directly — no unpacking/extraction needed
 - **Dramatically reduces NFS metadata I/O** (one file open vs thousands of layer files)
 - SquashFS images are compressed, read-only, and proven at 50-300GB scale (ATLAS "fat containers")
+- Rootless since Apptainer 1.1.0 (squashfuse image driver)
+- **Performance**: Kernel squashfs provides ~16x more IOPS than squashfuse for random reads. squashfuse is single-threaded — large Python imports may see penalties
 - Kubernetes integration requires [Singularity CRI](https://github.com/sylabs/singularity-cri) or sidecar pattern
+- **Best for Slurm-based clusters** — native Slurm integration, not Kubernetes-native
 
-### 4d. Registry architecture improvements
+### 4d. NVIDIA Enroot (Slurm/HPC clusters)
+
+Purpose-built for GPU training workloads on shared filesystems:
+
+- Converts Docker/OCI images to squashfs: `enroot import docker://nvcr.io/nvidia/pytorch:latest` → `.sqsh` file
+- Creates unprivileged sandboxes: `enroot create --name mycontainer image.sqsh`
+- **Slurm integration** via [Pyxis](https://github.com/NVIDIA/pyxis) plugin: `srun --container-image=image.sqsh`
+- Fully unprivileged, no daemon, multi-user capable
+- **Caveat**: Direct `srun --container-image` unsquashes on every launch (~7 min for large PyTorch images). Pre-creating containers avoids this.
+
+### 4e. Registry architecture improvements
 
 Instead of nodes pulling from a remote registry over NFS:
 
@@ -179,17 +208,18 @@ Instead of nodes pulling from a remote registry over NFS:
 
 ## 5. Decision Matrix
 
-| Approach | Complexity | Impact | Works with NFS? | Requires image changes? |
-|----------|-----------|--------|-----------------|------------------------|
-| Move containerd root to local SSD | Low | High | Eliminates NFS for images | No |
-| Enable imageMaximumGCAge | Low | Medium | Yes | No |
-| Spegel (P2P mirror) | Low-Medium | High | N/A (local) | No |
-| SOCI lazy pulling | Medium | Very High | N/A (on-demand fetch) | No (indexing only) |
-| Nydus + Dragonfly | Medium-High | Very High | N/A | Yes (or use zran) |
-| Pre-pull DaemonSet | Low | Medium | Yes | No |
-| CVMFS | High | High | Not recommended | Yes (repackage) |
-| Singularity/SquashFS | High | High | Yes (designed for it) | Yes (convert to SIF) |
-| Pre-baked node images | Medium | High | Eliminates pull entirely | No |
+| Approach | Complexity | Impact | Works with NFS? | Requires image changes? | Scheduler |
+|----------|-----------|--------|-----------------|------------------------|-----------|
+| Move containerd root to local SSD | Low | High | Eliminates NFS for images | No | Kubernetes |
+| Enable imageMaximumGCAge | Low | Medium | Yes | No | Kubernetes |
+| Spegel (P2P mirror) | Low-Medium | High | N/A (local) | No | Kubernetes |
+| SOCI lazy pulling | Medium | Very High | N/A (on-demand fetch) | No (indexing only) | Kubernetes |
+| Nydus + Dragonfly | Medium-High | Very High | N/A | Yes (or use zran) | Kubernetes |
+| Pre-pull DaemonSet | Low | Medium | Yes | No | Kubernetes |
+| CVMFS + snapshotter | High | High | Via CVMFS cache | Yes (repackage) | Kubernetes |
+| Singularity/SquashFS | Medium | High | Yes (designed for it) | Yes (convert to SIF) | Slurm |
+| NVIDIA Enroot + Pyxis | Medium | High | Yes (squashfs on NFS) | Yes (convert to .sqsh) | Slurm |
+| Pre-baked node images | Medium | High | Eliminates pull entirely | No | Any |
 
 ---
 
